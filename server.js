@@ -1,11 +1,438 @@
 const express = require('express');
 const cors = require('cors');
+const multer = require('multer');
+const AdmZip = require('adm-zip');
+const fs = require('fs');
+const path = require('path');
+const os = require('os');
+const crypto = require('crypto');
+const { execFileSync } = require('child_process');
 
 const app = express();
 const PORT = process.env.PORT || 3000;
 
+const upload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 50 * 1024 * 1024 }
+});
+
 app.use(cors());
-app.use(express.json({ limit: '25mb' }));
+app.use(express.json({ limit: '50mb' }));
+app.use(express.urlencoded({ extended: true, limit: '50mb' }));
+
+const ANDROID_HOME = process.env.ANDROID_HOME || '/opt/android-sdk';
+const BUILD_TOOLS_DIR = process.env.BUILD_TOOLS_DIR || path.join(ANDROID_HOME, 'build-tools', '34.0.0');
+const ANDROID_JAR = process.env.ANDROID_JAR || path.join(ANDROID_HOME, 'platforms', 'android-34', 'android.jar');
+
+function findTool(name, fallbackPaths = []) {
+  const candidates = [
+    path.join(BUILD_TOOLS_DIR, name),
+    path.join(ANDROID_HOME, 'platform-tools', name),
+    ...fallbackPaths
+  ];
+  for (const candidate of candidates) {
+    if (candidate && fs.existsSync(candidate)) {
+      return candidate;
+    }
+  }
+  return name;
+}
+
+const AAPT2 = findTool('aapt2');
+const D8 = findTool('d8');
+const ZIPALIGN = findTool('zipalign');
+const APKSIGNER = findTool('apksigner');
+const KEYTOOL = findTool('keytool', ['/usr/bin/keytool', '/opt/java/openjdk/bin/keytool']);
+
+function sanitizeAppName(rawName) {
+  const cleaned = String(rawName || 'MeuApp')
+    .replace(/[\r\n\t]+/g, ' ')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '\\\'')
+    .trim();
+  return cleaned || 'MeuApp';
+}
+
+function sanitizePackageName(appName) {
+  const slug = String(appName || 'webapp')
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[^a-z0-9]/g, '');
+  const safePart = slug && /^[a-z]/.test(slug) ? slug.slice(0, 20) : `app${slug.slice(0, 17) || 'builder'}`;
+  return `com.apkbuilder.${safePart}`;
+}
+
+function ensureKeystore(workDir) {
+  if (process.env.KEYSTORE_BASE64 && process.env.KEYSTORE_PASSWORD && process.env.KEY_ALIAS) {
+    const ksPath = path.join(workDir, 'release.keystore');
+    fs.writeFileSync(ksPath, Buffer.from(process.env.KEYSTORE_BASE64, 'base64'));
+    return {
+      keystorePath: ksPath,
+      storePass: process.env.KEYSTORE_PASSWORD,
+      keyAlias: process.env.KEY_ALIAS,
+      keyPass: process.env.KEY_PASSWORD || process.env.KEYSTORE_PASSWORD
+    };
+  }
+
+  const ksPath = path.join(workDir, 'debug.keystore');
+  const storePass = 'android';
+  const keyAlias = 'androiddebugkey';
+  const keyPass = 'android';
+
+  execFileSync(KEYTOOL, [
+    '-genkeypair',
+    '-v',
+    '-keystore', ksPath,
+    '-storepass', storePass,
+    '-alias', keyAlias,
+    '-keypass', keyPass,
+    '-keyalg', 'RSA',
+    '-keysize', '2048',
+    '-validity', '10000',
+    '-dname', 'CN=APK Builder,OU=Dev,O=Railway,L=Mafra,ST=SC,C=BR'
+  ], { stdio: 'pipe' });
+
+  return { keystorePath: ksPath, storePass, keyAlias, keyPass };
+}
+
+function writeAssets(assetsDir, req) {
+  fs.mkdirSync(assetsDir, { recursive: true });
+
+  if (req.files && req.files.htmlZip && req.files.htmlZip[0]) {
+    const zip = new AdmZip(req.files.htmlZip[0].buffer);
+    zip.extractAllTo(assetsDir, true);
+    if (!fs.existsSync(path.join(assetsDir, 'index.html'))) {
+      const entries = zip.getEntries().filter((e) => !e.isDirectory && e.entryName.toLowerCase().endsWith('.html'));
+      if (entries.length > 0) {
+        const firstHtml = fs.readFileSync(path.join(assetsDir, entries[0].entryName));
+        fs.writeFileSync(path.join(assetsDir, 'index.html'), firstHtml);
+      }
+    }
+    return;
+  }
+
+  let htmlContent = '';
+  if (req.files && req.files.htmlFile && req.files.htmlFile[0]) {
+    htmlContent = req.files.htmlFile[0].buffer.toString('utf8');
+  } else if (typeof req.body?.htmlContent === 'string') {
+    htmlContent = req.body.htmlContent;
+  } else if (typeof req.body?.html === 'string') {
+    htmlContent = req.body.html;
+  }
+
+  if (!htmlContent || !htmlContent.trim()) {
+    throw new Error('Envie htmlContent/html no corpo ou um arquivo HTML/ZIP.');
+  }
+
+  fs.writeFileSync(path.join(assetsDir, 'index.html'), htmlContent, 'utf8');
+}
+
+function writeIconResource(resDir, req) {
+  const drawableDir = path.join(resDir, 'drawable');
+  fs.mkdirSync(drawableDir, { recursive: true });
+
+  let iconBuffer = null;
+
+  if (req.files && req.files.iconFile && req.files.iconFile[0]) {
+    iconBuffer = req.files.iconFile[0].buffer;
+  } else if (typeof req.body?.iconBase64 === 'string' && req.body.iconBase64.trim()) {
+    const base64Clean = req.body.iconBase64.replace(/^data:image\/\w+;base64,/, '');
+    iconBuffer = Buffer.from(base64Clean, 'base64');
+  }
+
+  if (iconBuffer && iconBuffer.length > 0) {
+    fs.writeFileSync(path.join(drawableDir, 'app_icon.png'), iconBuffer);
+    return;
+  }
+
+  // Fallback PNG 1x1 roxo válido caso nenhum ícone seja enviado
+  const fallbackPng = Buffer.from(
+    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==',
+    'base64'
+  );
+  fs.writeFileSync(path.join(drawableDir, 'app_icon.png'), fallbackPng);
+}
+
+function generateAndroidProject(workDir, appName, packageName, req) {
+  const srcDir = path.join(workDir, 'src');
+  const pkgPath = path.join(srcDir, ...packageName.split('.'));
+  const resDir = path.join(workDir, 'res');
+  const valuesDir = path.join(resDir, 'values');
+  const mipmapDir = path.join(resDir, 'mipmap-anydpi-v26');
+  const assetsDir = path.join(workDir, 'assets');
+  const classesDir = path.join(workDir, 'classes');
+  const dexDir = path.join(workDir, 'dex');
+
+  fs.mkdirSync(pkgPath, { recursive: true });
+  fs.mkdirSync(valuesDir, { recursive: true });
+  fs.mkdirSync(mipmapDir, { recursive: true });
+  fs.mkdirSync(classesDir, { recursive: true });
+  fs.mkdirSync(dexDir, { recursive: true });
+
+  writeAssets(assetsDir, req);
+  writeIconResource(resDir, req);
+
+  fs.writeFileSync(
+    path.join(valuesDir, 'strings.xml'),
+    `<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">${sanitizeAppName(appName)}</string>
+</resources>
+`,
+    'utf8'
+  );
+
+  fs.writeFileSync(
+    path.join(valuesDir, 'styles.xml'),
+    `<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.App.FullScreen" parent="android:Theme.DeviceDefault.NoActionBar.Fullscreen">
+        <item name="android:windowBackground">#12091D</item>
+        <item name="android:windowFullscreen">true</item>
+        <item name="android:windowContentOverlay">@null</item>
+    </style>
+</resources>
+`,
+    'utf8'
+  );
+
+  const adaptiveIconXml = `<?xml version="1.0" encoding="utf-8"?>
+<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+    <background android:drawable="@drawable/app_icon"/>
+    <foreground android:drawable="@drawable/app_icon"/>
+</adaptive-icon>
+`;
+  fs.writeFileSync(path.join(mipmapDir, 'ic_launcher.xml'), adaptiveIconXml, 'utf8');
+  fs.writeFileSync(path.join(mipmapDir, 'ic_launcher_round.xml'), adaptiveIconXml, 'utf8');
+
+  fs.writeFileSync(
+    path.join(workDir, 'AndroidManifest.xml'),
+    `<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="${packageName}">
+
+    <uses-permission android:name="android.permission.INTERNET"/>
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE"/>
+
+    <application
+        android:allowBackup="true"
+        android:hardwareAccelerated="true"
+        android:icon="@mipmap/ic_launcher"
+        android:roundIcon="@mipmap/ic_launcher_round"
+        android:label="@string/app_name"
+        android:supportsRtl="true"
+        android:theme="@style/Theme.App.FullScreen"
+        android:usesCleartextTraffic="true">
+
+        <activity
+            android:name="${packageName}.MainActivity"
+            android:configChanges="orientation|screenSize|keyboardHidden|uiMode"
+            android:exported="true"
+            android:windowSoftInputMode="adjustResize">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN"/>
+                <category android:name="android.intent.category.LAUNCHER"/>
+            </intent-filter>
+        </activity>
+    </application>
+</manifest>
+`,
+    'utf8'
+  );
+
+  fs.writeFileSync(
+    path.join(pkgPath, 'MainActivity.java'),
+    `package ${packageName};
+
+import android.app.Activity;
+import android.os.Build;
+import android.os.Bundle;
+import android.view.View;
+import android.view.WindowManager;
+import android.webkit.WebSettings;
+import android.webkit.WebView;
+import android.webkit.WebViewClient;
+
+public class MainActivity extends Activity {
+    private WebView webView;
+
+    @Override
+    protected void onCreate(Bundle savedInstanceState) {
+        super.onCreate(savedInstanceState);
+        getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+
+        webView = new WebView(this);
+        webView.setOverScrollMode(View.OVER_SCROLL_NEVER);
+        webView.setLayerType(View.LAYER_TYPE_HARDWARE, null);
+
+        WebSettings settings = webView.getSettings();
+        settings.setJavaScriptEnabled(true);
+        settings.setDomStorageEnabled(true);
+        settings.setDatabaseEnabled(true);
+        settings.setAllowFileAccess(true);
+        settings.setAllowContentAccess(true);
+        settings.setMediaPlaybackRequiresUserGesture(false);
+        settings.setMixedContentMode(WebSettings.MIXED_CONTENT_ALWAYS_ALLOW);
+        settings.setUseWideViewPort(true);
+        settings.setLoadWithOverviewMode(true);
+        settings.setBuiltInZoomControls(false);
+        settings.setDisplayZoomControls(false);
+
+        webView.setWebViewClient(new WebViewClient());
+        setContentView(webView);
+        applyImmersiveMode();
+        webView.loadUrl("file:///android_asset/index.html");
+    }
+
+    private void applyImmersiveMode() {
+        View decorView = getWindow().getDecorView();
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.KITKAT) {
+            decorView.setSystemUiVisibility(
+                View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
+                | View.SYSTEM_UI_FLAG_LAYOUT_STABLE
+                | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
+                | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
+                | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
+                | View.SYSTEM_UI_FLAG_FULLSCREEN
+            );
+        }
+    }
+
+    @Override
+    public void onWindowFocusChanged(boolean hasFocus) {
+        super.onWindowFocusChanged(hasFocus);
+        if (hasFocus) {
+            applyImmersiveMode();
+        }
+    }
+
+    @Override
+    public void onBackPressed() {
+        if (webView != null && webView.canGoBack()) {
+            webView.goBack();
+        } else {
+            super.onBackPressed();
+        }
+    }
+}
+`,
+    'utf8'
+  );
+
+  return { srcDir, resDir, assetsDir, classesDir, dexDir };
+}
+
+function collectJavaFiles(dir) {
+  let results = [];
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) {
+      results = results.concat(collectJavaFiles(full));
+    } else if (entry.name.endsWith('.java')) {
+      results.push(full);
+    }
+  }
+  return results;
+}
+
+function collectClassFiles(dir) {
+  let results = [];
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) {
+      results = results.concat(collectClassFiles(full));
+    } else if (entry.name.endsWith('.class')) {
+      results.push(full);
+    }
+  }
+  return results;
+}
+
+function compileApk(workDir, appName, req) {
+  const packageName = sanitizePackageName(appName);
+  const { srcDir, resDir, assetsDir, classesDir, dexDir } = generateAndroidProject(
+    workDir,
+    appName,
+    packageName,
+    req
+  );
+
+  const compiledResZip = path.join(workDir, 'compiled_res.zip');
+  const unsignedApk = path.join(workDir, 'app-unsigned.apk');
+  const alignedApk = path.join(workDir, 'app-aligned.apk');
+  const signedApk = path.join(workDir, 'app-release.apk');
+
+  // 1. Compila recursos com aapt2
+  execFileSync(AAPT2, [
+    'compile',
+    '--dir', resDir,
+    '-o', compiledResZip
+  ], { stdio: 'pipe' });
+
+  // 2. Linka recursos, assets e AndroidManifest gerando R.java
+  execFileSync(AAPT2, [
+    'link',
+    '-o', unsignedApk,
+    '-I', ANDROID_JAR,
+    '--manifest', path.join(workDir, 'AndroidManifest.xml'),
+    '-A', assetsDir,
+    '--java', srcDir,
+    '--auto-add-overlay',
+    compiledResZip
+  ], { stdio: 'pipe' });
+
+  // 3. Compila classes Java
+  const javaFiles = collectJavaFiles(srcDir);
+  execFileSync('javac', [
+    '-source', '17',
+    '-target', '17',
+    '-encoding', 'UTF-8',
+    '-cp', ANDROID_JAR,
+    '-d', classesDir,
+    ...javaFiles
+  ], { stdio: 'pipe' });
+
+  // 4. Converte .class para classes.dex com d8
+  const classFiles = collectClassFiles(classesDir);
+  execFileSync(D8, [
+    '--lib', ANDROID_JAR,
+    '--output', dexDir,
+    ...classFiles
+  ], { stdio: 'pipe' });
+
+  // 5. Insere classes.dex dentro do APK
+  const apkZip = new AdmZip(unsignedApk);
+  const dexPath = path.join(dexDir, 'classes.dex');
+  apkZip.addFile('classes.dex', fs.readFileSync(dexPath));
+  apkZip.writeZip(unsignedApk);
+
+  // 6. Alinha o APK (4 bytes)
+  execFileSync(ZIPALIGN, [
+    '-f',
+    '-p',
+    '4',
+    unsignedApk,
+    alignedApk
+  ], { stdio: 'pipe' });
+
+  // 7. Assina o APK
+  const signer = ensureKeystore(workDir);
+  execFileSync(APKSIGNER, [
+    'sign',
+    '--ks', signer.keystorePath,
+    '--ks-key-alias', signer.keyAlias,
+    '--ks-pass', `pass:${signer.storePass}`,
+    '--key-pass', `pass:${signer.keyPass}`,
+    '--out', signedApk,
+    alignedApk
+  ], { stdio: 'pipe' });
+
+  return signedApk;
+}
 
 app.get('/', (req, res) => {
   res.status(200).json({
@@ -19,21 +446,38 @@ app.get('/health', (req, res) => {
   res.status(200).send('OK');
 });
 
-app.post('/build', (req, res) => {
-  const { appName, htmlContent } = req.body || {};
+app.post(
+  '/build',
+  upload.fields([
+    { name: 'htmlFile', maxCount: 1 },
+    { name: 'htmlZip', maxCount: 1 },
+    { name: 'iconFile', maxCount: 1 }
+  ]),
+  (req, res) => {
+    const buildId = crypto.randomBytes(6).toString('hex');
+    const workDir = fs.mkdtempSync(path.join(os.tmpdir(), `apk-${buildId}-`));
 
-  if (!appName || !htmlContent) {
-    return res.status(400).json({
-      error: 'Informe appName e htmlContent no corpo da requisição.'
-    });
+    try {
+      const appName = req.body?.appName || req.body?.name || 'MeuApp';
+      const signedApkPath = compileApk(workDir, appName, req);
+      const safeFileName = `${String(appName).replace(/[^a-zA-Z0-9_-]/g, '_') || 'app'}.apk`;
+
+      res.setHeader('Content-Type', 'application/vnd.android.package-archive');
+      res.setHeader('Content-Disposition', `attachment; filename="${safeFileName}"`);
+
+      const apkBuffer = fs.readFileSync(signedApkPath);
+      fs.rmSync(workDir, { recursive: true, force: true });
+      return res.status(200).send(apkBuffer);
+    } catch (err) {
+      fs.rmSync(workDir, { recursive: true, force: true });
+      console.error(`[build:${buildId}] Erro:`, err);
+      return res.status(500).json({
+        error: 'Falha ao compilar o APK.',
+        details: err.message
+      });
+    }
   }
-
-  return res.status(202).json({
-    status: 'queued',
-    appName,
-    message: 'Servidor apk-builder online e pronto para receber o fluxo de build.'
-  });
-});
+);
 
 app.listen(PORT, '0.0.0.0', () => {
   console.log(`apk-builder a correr na porta ${PORT}`);
