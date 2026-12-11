@@ -56,7 +56,13 @@ function sanitizeAppName(rawName) {
   return cleaned || 'MeuApp';
 }
 
-function sanitizePackageName(appName) {
+function sanitizePackageName(appName, rawPackageId = '') {
+  const candidate = String(rawPackageId || '').trim().toLowerCase();
+  const validPkgRegex = /^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)+$/;
+  if (validPkgRegex.test(candidate) && candidate.length <= 120) {
+    return candidate;
+  }
+
   const slug = String(appName || 'webapp')
     .toLowerCase()
     .normalize('NFD')
@@ -131,29 +137,45 @@ function writeAssets(assetsDir, req) {
   fs.writeFileSync(path.join(assetsDir, 'index.html'), htmlContent, 'utf8');
 }
 
+function isPngBuffer(buf) {
+  if (!Buffer.isBuffer(buf) || buf.length < 8) return false;
+  return (
+    buf[0] === 0x89 &&
+    buf[1] === 0x50 &&
+    buf[2] === 0x4e &&
+    buf[3] === 0x47 &&
+    buf[4] === 0x0d &&
+    buf[5] === 0x0a &&
+    buf[6] === 0x1a &&
+    buf[7] === 0x0a
+  );
+}
+
 function writeIconResource(resDir, req) {
   const drawableDir = path.join(resDir, 'drawable');
   fs.mkdirSync(drawableDir, { recursive: true });
+
+  const fallbackPng = Buffer.from(
+    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==',
+    'base64'
+  );
 
   let iconBuffer = null;
 
   if (req.files && req.files.iconFile && req.files.iconFile[0]) {
     iconBuffer = req.files.iconFile[0].buffer;
   } else if (typeof req.body?.iconBase64 === 'string' && req.body.iconBase64.trim()) {
-    const base64Clean = req.body.iconBase64.replace(/^data:image\/\w+;base64,/, '');
-    iconBuffer = Buffer.from(base64Clean, 'base64');
+    const base64Clean = req.body.iconBase64.replace(/^data:image\/[^;]+;base64,/, '').trim();
+    if (base64Clean) {
+      iconBuffer = Buffer.from(base64Clean, 'base64');
+    }
   }
 
-  if (iconBuffer && iconBuffer.length > 0) {
+  if (iconBuffer && isPngBuffer(iconBuffer)) {
     fs.writeFileSync(path.join(drawableDir, 'app_icon.png'), iconBuffer);
     return;
   }
 
-  // Fallback PNG 1x1 roxo válido caso nenhum ícone seja enviado
-  const fallbackPng = Buffer.from(
-    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==',
-    'base64'
-  );
   fs.writeFileSync(path.join(drawableDir, 'app_icon.png'), fallbackPng);
 }
 
@@ -214,6 +236,8 @@ function generateAndroidProject(workDir, appName, packageName, req) {
     `<?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="${packageName}">
+
+    <uses-sdk android:minSdkVersion="24" android:targetSdkVersion="34"/>
 
     <uses-permission android:name="android.permission.INTERNET"/>
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE"/>
@@ -352,8 +376,8 @@ function collectClassFiles(dir) {
   return results;
 }
 
-function compileApk(workDir, appName, req) {
-  const packageName = sanitizePackageName(appName);
+function compileApk(workDir, appName, packageId, req) {
+  const packageName = sanitizePackageName(appName, packageId);
   const { srcDir, resDir, assetsDir, classesDir, dexDir } = generateAndroidProject(
     workDir,
     appName,
@@ -366,14 +390,12 @@ function compileApk(workDir, appName, req) {
   const alignedApk = path.join(workDir, 'app-aligned.apk');
   const signedApk = path.join(workDir, 'app-release.apk');
 
-  // 1. Compila recursos com aapt2
   execFileSync(AAPT2, [
     'compile',
     '--dir', resDir,
     '-o', compiledResZip
   ], { stdio: 'pipe' });
 
-  // 2. Linka recursos, assets e AndroidManifest gerando R.java
   execFileSync(AAPT2, [
     'link',
     '-o', unsignedApk,
@@ -385,7 +407,6 @@ function compileApk(workDir, appName, req) {
     compiledResZip
   ], { stdio: 'pipe' });
 
-  // 3. Compila classes Java
   const javaFiles = collectJavaFiles(srcDir);
   execFileSync('javac', [
     '-source', '17',
@@ -396,7 +417,6 @@ function compileApk(workDir, appName, req) {
     ...javaFiles
   ], { stdio: 'pipe' });
 
-  // 4. Converte .class para classes.dex com d8
   const classFiles = collectClassFiles(classesDir);
   execFileSync(D8, [
     '--lib', ANDROID_JAR,
@@ -404,13 +424,11 @@ function compileApk(workDir, appName, req) {
     ...classFiles
   ], { stdio: 'pipe' });
 
-  // 5. Insere classes.dex dentro do APK
   const apkZip = new AdmZip(unsignedApk);
   const dexPath = path.join(dexDir, 'classes.dex');
   apkZip.addFile('classes.dex', fs.readFileSync(dexPath));
   apkZip.writeZip(unsignedApk);
 
-  // 6. Alinha o APK (4 bytes)
   execFileSync(ZIPALIGN, [
     '-f',
     '-p',
@@ -419,7 +437,6 @@ function compileApk(workDir, appName, req) {
     alignedApk
   ], { stdio: 'pipe' });
 
-  // 7. Assina o APK
   const signer = ensureKeystore(workDir);
   execFileSync(APKSIGNER, [
     'sign',
@@ -459,7 +476,8 @@ app.post(
 
     try {
       const appName = req.body?.appName || req.body?.name || 'MeuApp';
-      const signedApkPath = compileApk(workDir, appName, req);
+      const packageId = req.body?.packageId || '';
+      const signedApkPath = compileApk(workDir, appName, packageId, req);
       const safeFileName = `${String(appName).replace(/[^a-zA-Z0-9_-]/g, '_') || 'app'}.apk`;
 
       res.setHeader('Content-Type', 'application/vnd.android.package-archive');
