@@ -157,6 +157,9 @@ async function writeIconResource(resDir, req) {
   const drawableDir = path.join(resDir, 'drawable');
   fs.mkdirSync(drawableDir, { recursive: true });
 
+  // Ajuste aqui para testar o zoom do ícone (ex.: 1.03, 1.05, 1.08)
+  const ICON_SCALE_FACTOR = 1.05;
+
   const outIconPath = path.join(drawableDir, 'app_icon.png');
   let iconBuffer = null;
 
@@ -177,9 +180,14 @@ async function writeIconResource(resDir, req) {
   if (iconBuffer && iconBuffer.length > 0) {
     try {
       const image = await Jimp.read(iconBuffer);
-      // Preserva o recorte pronto sem adicionar bordas ou reduzir para uma caixa interna menor
-      if (image.bitmap.width !== 512 || image.bitmap.height !== 512) {
-        image.cover(512, 512);
+      image.cover(512, 512);
+      if (ICON_SCALE_FACTOR !== 1) {
+        const scaledW = Math.round(512 * ICON_SCALE_FACTOR);
+        const scaledH = Math.round(512 * ICON_SCALE_FACTOR);
+        image.resize(scaledW, scaledH);
+        const cropX = Math.max(0, Math.floor((scaledW - 512) / 2));
+        const cropY = Math.max(0, Math.floor((scaledH - 512) / 2));
+        image.crop(cropX, cropY, 512, 512);
       }
       await image.writeAsync(outIconPath);
       return;
