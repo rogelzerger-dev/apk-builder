@@ -157,8 +157,8 @@ async function writeIconResource(resDir, req) {
   const drawableDir = path.join(resDir, 'drawable');
   fs.mkdirSync(drawableDir, { recursive: true });
 
-  // Valores menores que 1.0 abrem o enquadramento (ex.: 0.92, 0.91, 0.90)
-  const ICON_SCALE_FACTOR = 0.92;
+  // Valores menores que 1.0 abrem o enquadramento (ex.: 0.93, 0.92, 0.91)
+  const ICON_SCALE_FACTOR = 0.93;
 
   const outIconPath = path.join(drawableDir, 'app_icon.png');
   let iconBuffer = null;
