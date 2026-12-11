@@ -162,11 +162,20 @@ async function writeIconResource(resDir, req) {
   if (iconBuffer && iconBuffer.length > 0) {
     try {
       const image = await Jimp.read(iconBuffer);
-      image.contain(512, 512);
+      // Preserva o recorte pronto sem adicionar bordas ou reduzir para uma caixa interna menor
+      if (image.bitmap.width !== 512 || image.bitmap.height !== 512) {
+        image.cover(512, 512);
+      }
       await image.writeAsync(outIconPath);
       return;
     } catch (err) {
-      console.warn('[icon] Falha ao converter ícone recebido, usando fallback:', err.message);
+      console.warn('[icon] Falha ao processar ícone recebido, tentando gravar buffer direto:', err.message);
+      try {
+        fs.writeFileSync(outIconPath, iconBuffer);
+        return;
+      } catch (writeErr) {
+        console.warn('[icon] Falha ao gravar buffer direto, usando fallback:', writeErr.message);
+      }
     }
   }
 
