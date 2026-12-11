@@ -2,6 +2,7 @@ const express = require('express');
 const cors = require('cors');
 const multer = require('multer');
 const AdmZip = require('adm-zip');
+const Jimp = require('jimp');
 const fs = require('fs');
 const path = require('path');
 const os = require('os');
@@ -137,29 +138,11 @@ function writeAssets(assetsDir, req) {
   fs.writeFileSync(path.join(assetsDir, 'index.html'), htmlContent, 'utf8');
 }
 
-function isPngBuffer(buf) {
-  if (!Buffer.isBuffer(buf) || buf.length < 8) return false;
-  return (
-    buf[0] === 0x89 &&
-    buf[1] === 0x50 &&
-    buf[2] === 0x4e &&
-    buf[3] === 0x47 &&
-    buf[4] === 0x0d &&
-    buf[5] === 0x0a &&
-    buf[6] === 0x1a &&
-    buf[7] === 0x0a
-  );
-}
-
-function writeIconResource(resDir, req) {
+async function writeIconResource(resDir, req) {
   const drawableDir = path.join(resDir, 'drawable');
   fs.mkdirSync(drawableDir, { recursive: true });
 
-  const fallbackPng = Buffer.from(
-    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==',
-    'base64'
-  );
-
+  const outIconPath = path.join(drawableDir, 'app_icon.png');
   let iconBuffer = null;
 
   if (req.files && req.files.iconFile && req.files.iconFile[0]) {
@@ -169,17 +152,29 @@ function writeIconResource(resDir, req) {
     if (base64Clean) {
       iconBuffer = Buffer.from(base64Clean, 'base64');
     }
+  } else if (typeof req.body?.iconDataUrl === 'string' && req.body.iconDataUrl.trim()) {
+    const base64Clean = req.body.iconDataUrl.replace(/^data:image\/[^;]+;base64,/, '').trim();
+    if (base64Clean) {
+      iconBuffer = Buffer.from(base64Clean, 'base64');
+    }
   }
 
-  if (iconBuffer && isPngBuffer(iconBuffer)) {
-    fs.writeFileSync(path.join(drawableDir, 'app_icon.png'), iconBuffer);
-    return;
+  if (iconBuffer && iconBuffer.length > 0) {
+    try {
+      const image = await Jimp.read(iconBuffer);
+      image.contain(512, 512);
+      await image.writeAsync(outIconPath);
+      return;
+    } catch (err) {
+      console.warn('[icon] Falha ao converter ícone recebido, usando fallback:', err.message);
+    }
   }
 
-  fs.writeFileSync(path.join(drawableDir, 'app_icon.png'), fallbackPng);
+  const fallbackImage = new Jimp(512, 512, 0x3b186bff);
+  await fallbackImage.writeAsync(outIconPath);
 }
 
-function generateAndroidProject(workDir, appName, packageName, req) {
+async function generateAndroidProject(workDir, appName, packageName, req) {
   const srcDir = path.join(workDir, 'src');
   const pkgPath = path.join(srcDir, ...packageName.split('.'));
   const resDir = path.join(workDir, 'res');
@@ -196,7 +191,7 @@ function generateAndroidProject(workDir, appName, packageName, req) {
   fs.mkdirSync(dexDir, { recursive: true });
 
   writeAssets(assetsDir, req);
-  writeIconResource(resDir, req);
+  await writeIconResource(resDir, req);
 
   fs.writeFileSync(
     path.join(valuesDir, 'strings.xml'),
@@ -376,9 +371,9 @@ function collectClassFiles(dir) {
   return results;
 }
 
-function compileApk(workDir, appName, packageId, req) {
+async function compileApk(workDir, appName, packageId, req) {
   const packageName = sanitizePackageName(appName, packageId);
-  const { srcDir, resDir, assetsDir, classesDir, dexDir } = generateAndroidProject(
+  const { srcDir, resDir, assetsDir, classesDir, dexDir } = await generateAndroidProject(
     workDir,
     appName,
     packageName,
@@ -470,14 +465,14 @@ app.post(
     { name: 'htmlZip', maxCount: 1 },
     { name: 'iconFile', maxCount: 1 }
   ]),
-  (req, res) => {
+  async (req, res) => {
     const buildId = crypto.randomBytes(6).toString('hex');
     const workDir = fs.mkdtempSync(path.join(os.tmpdir(), `apk-${buildId}-`));
 
     try {
       const appName = req.body?.appName || req.body?.name || 'MeuApp';
       const packageId = req.body?.packageId || '';
-      const signedApkPath = compileApk(workDir, appName, packageId, req);
+      const signedApkPath = await compileApk(workDir, appName, packageId, req);
       const safeFileName = `${String(appName).replace(/[^a-zA-Z0-9_-]/g, '_') || 'app'}.apk`;
 
       res.setHeader('Content-Type', 'application/vnd.android.package-archive');
