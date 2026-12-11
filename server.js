@@ -157,8 +157,8 @@ async function writeIconResource(resDir, req) {
   const drawableDir = path.join(resDir, 'drawable');
   fs.mkdirSync(drawableDir, { recursive: true });
 
-  // Ajuste aqui para testar o zoom do ícone (ex.: 1.03, 1.05, 1.08)
-  const ICON_SCALE_FACTOR = 1.05;
+  // Valores menores que 1.0 abrem o enquadramento (ex.: 0.92, 0.90, 0.88)
+  const ICON_SCALE_FACTOR = 0.90;
 
   const outIconPath = path.join(drawableDir, 'app_icon.png');
   let iconBuffer = null;
@@ -182,12 +182,16 @@ async function writeIconResource(resDir, req) {
       const image = await Jimp.read(iconBuffer);
       image.cover(512, 512);
       if (ICON_SCALE_FACTOR !== 1) {
-        const scaledW = Math.round(512 * ICON_SCALE_FACTOR);
-        const scaledH = Math.round(512 * ICON_SCALE_FACTOR);
+        const scaledW = Math.max(1, Math.round(512 * ICON_SCALE_FACTOR));
+        const scaledH = Math.max(1, Math.round(512 * ICON_SCALE_FACTOR));
         image.resize(scaledW, scaledH);
-        const cropX = Math.max(0, Math.floor((scaledW - 512) / 2));
-        const cropY = Math.max(0, Math.floor((scaledH - 512) / 2));
-        image.crop(cropX, cropY, 512, 512);
+
+        const canvas = new Jimp(512, 512, 0x000000ff);
+        const offsetX = Math.floor((512 - scaledW) / 2);
+        const offsetY = Math.floor((512 - scaledH) / 2);
+        canvas.composite(image, offsetX, offsetY);
+        await canvas.writeAsync(outIconPath);
+        return;
       }
       await image.writeAsync(outIconPath);
       return;
