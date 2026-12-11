@@ -73,6 +73,21 @@ function sanitizePackageName(appName, rawPackageId = '') {
   return `com.apkbuilder.${safePart}`;
 }
 
+function sanitizeVersionCode(rawVersionCode) {
+  const parsed = parseInt(String(rawVersionCode || '1'), 10);
+  if (Number.isInteger(parsed) && parsed > 0) {
+    return String(parsed);
+  }
+  return '1';
+}
+
+function sanitizeVersionName(rawVersionName) {
+  const cleaned = String(rawVersionName || '1.0')
+    .replace(/["'<>]/g, '')
+    .trim();
+  return cleaned || '1.0';
+}
+
 function ensureKeystore(workDir) {
   if (process.env.KEYSTORE_BASE64 && process.env.KEYSTORE_PASSWORD && process.env.KEY_ALIAS) {
     const ksPath = path.join(workDir, 'release.keystore');
@@ -183,7 +198,7 @@ async function writeIconResource(resDir, req) {
   await fallbackImage.writeAsync(outIconPath);
 }
 
-async function generateAndroidProject(workDir, appName, packageName, req) {
+async function generateAndroidProject(workDir, appName, packageName, versionCode, versionName, req) {
   const srcDir = path.join(workDir, 'src');
   const pkgPath = path.join(srcDir, ...packageName.split('.'));
   const resDir = path.join(workDir, 'res');
@@ -239,7 +254,9 @@ async function generateAndroidProject(workDir, appName, packageName, req) {
     path.join(workDir, 'AndroidManifest.xml'),
     `<?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
-    package="${packageName}">
+    package="${packageName}"
+    android:versionCode="${versionCode}"
+    android:versionName="${versionName}">
 
     <uses-sdk android:minSdkVersion="24" android:targetSdkVersion="34"/>
 
@@ -382,10 +399,14 @@ function collectClassFiles(dir) {
 
 async function compileApk(workDir, appName, packageId, req) {
   const packageName = sanitizePackageName(appName, packageId);
+  const versionCode = sanitizeVersionCode(req.body?.versionCode);
+  const versionName = sanitizeVersionName(req.body?.versionName);
   const { srcDir, resDir, assetsDir, classesDir, dexDir } = await generateAndroidProject(
     workDir,
     appName,
     packageName,
+    versionCode,
+    versionName,
     req
   );
 
