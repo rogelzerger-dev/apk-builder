@@ -9,16 +9,13 @@ ENV PATH="${PATH}:${ANDROID_HOME}/cmdline-tools/latest/bin:${ANDROID_HOME}/platf
 
 WORKDIR /app
 
-# Dependências do sistema para Java, zip/unzip, download e zipalign
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
     openjdk-17-jdk-headless \
     unzip \
     wget \
-    zipalign \
     && rm -rf /var/lib/apt/lists/*
 
-# Instala Android SDK command-line tools, platform-tools, platform android-34 e build-tools 34.0.0
 RUN mkdir -p ${ANDROID_HOME}/cmdline-tools \
     && wget -q https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip -O /tmp/cmdline-tools.zip \
     && unzip -q /tmp/cmdline-tools.zip -d ${ANDROID_HOME}/cmdline-tools \
@@ -26,7 +23,8 @@ RUN mkdir -p ${ANDROID_HOME}/cmdline-tools \
     && rm -f /tmp/cmdline-tools.zip \
     && yes | sdkmanager --sdk_root=${ANDROID_HOME} --licenses > /dev/null \
     && sdkmanager --sdk_root=${ANDROID_HOME} "platform-tools" "platforms;android-34" "build-tools;34.0.0" \
-    && ls -la ${BUILD_TOOLS_DIR}/apksigner ${BUILD_TOOLS_DIR}/aapt2 ${BUILD_TOOLS_DIR}/d8
+    && rm -rf ${ANDROID_HOME}/.temp \
+    && ls -la ${BUILD_TOOLS_DIR}/apksigner ${BUILD_TOOLS_DIR}/aapt2 ${BUILD_TOOLS_DIR}/d8 ${BUILD_TOOLS_DIR}/zipalign
 
 COPY package*.json ./
 RUN npm install --omit=dev
