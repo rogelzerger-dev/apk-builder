@@ -157,7 +157,6 @@ async function writeIconResource(resDir, req) {
   const drawableDir = path.join(resDir, 'drawable');
   fs.mkdirSync(drawableDir, { recursive: true });
 
-  // Valores menores que 1.0 abrem o enquadramento (ex.: 0.92, 0.90, 0.88)
   const ICON_SCALE_FACTOR = 0.90;
 
   const outIconPath = path.join(drawableDir, 'app_icon.png');
@@ -306,16 +305,41 @@ async function generateAndroidProject(workDir, appName, packageName, versionCode
     `package ${packageName};
 
 import android.app.Activity;
+import android.content.Intent;
+import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
+import android.util.Base64;
 import android.view.View;
 import android.view.WindowManager;
+import android.webkit.JavascriptInterface;
+import android.webkit.ValueCallback;
+import android.webkit.WebChromeClient;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
+import android.widget.Toast;
+import java.io.ByteArrayOutputStream;
+import java.io.InputStream;
 
 public class MainActivity extends Activity {
+    private static final int FILE_CHOOSER_REQUEST_CODE = 1001;
+    private static final int STUDIO_PHOTO_REQUEST_CODE = 1003;
+
     private WebView webView;
+    private ValueCallback<Uri[]> filePathCallback;
+    private final Handler mainHandler = new Handler(Looper.getMainLooper());
+
+    private String escapeJsString(String value) {
+        if (value == null) return "";
+        return value
+            .replace("\\\\", "\\\\\\\\")
+            .replace("'", "\\\\'")
+            .replace("\\r", "\\\\r")
+            .replace("\\n", "\\\\n");
+    }
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -339,10 +363,137 @@ public class MainActivity extends Activity {
         settings.setBuiltInZoomControls(false);
         settings.setDisplayZoomControls(false);
 
+        webView.addJavascriptInterface(new AndroidBridge(), "AndroidBridge");
         webView.setWebViewClient(new WebViewClient());
+        webView.setWebChromeClient(new WebChromeClient() {
+            @Override
+            public boolean onShowFileChooser(
+                WebView view,
+                ValueCallback<Uri[]> callback,
+                FileChooserParams fileChooserParams
+            ) {
+                if (filePathCallback != null) {
+                    filePathCallback.onReceiveValue(null);
+                }
+                filePathCallback = callback;
+
+                String mimeType = "*/*";
+                if (fileChooserParams != null && fileChooserParams.getAcceptTypes() != null) {
+                    for (String t : fileChooserParams.getAcceptTypes()) {
+                        if (t != null && t.contains("image")) {
+                            mimeType = "image/*";
+                            break;
+                        }
+                    }
+                }
+
+                Intent intent = new Intent(Intent.ACTION_GET_CONTENT);
+                intent.addCategory(Intent.CATEGORY_OPENABLE);
+                intent.setType(mimeType);
+                intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+
+                try {
+                    startActivityForResult(
+                        Intent.createChooser(intent, "Escolher arquivo"),
+                        FILE_CHOOSER_REQUEST_CODE
+                    );
+                    return true;
+                } catch (Exception e) {
+                    if (filePathCallback != null) {
+                        filePathCallback.onReceiveValue(null);
+                        filePathCallback = null;
+                    }
+                    return false;
+                }
+            }
+        });
+
         setContentView(webView);
         applyImmersiveMode();
         webView.loadUrl("file:///android_asset/index.html");
+    }
+
+    public class AndroidBridge {
+        @JavascriptInterface
+        public void pickPhotoForStudio() {
+            mainHandler.post(() -> {
+                Toast.makeText(MainActivity.this, "Chamou pickPhotoForStudio", Toast.LENGTH_SHORT).show();
+                try {
+                    Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+                    intent.addCategory(Intent.CATEGORY_OPENABLE);
+                    intent.setType("image/*");
+                    intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                    startActivityForResult(intent, STUDIO_PHOTO_REQUEST_CODE);
+                } catch (Exception e) {
+                    Toast.makeText(MainActivity.this, "Erro OPEN_DOCUMENT: " + e.getMessage(), Toast.LENGTH_LONG).show();
+                    try {
+                        Intent fallback = new Intent(Intent.ACTION_GET_CONTENT);
+                        fallback.addCategory(Intent.CATEGORY_OPENABLE);
+                        fallback.setType("image/*");
+                        startActivityForResult(fallback, STUDIO_PHOTO_REQUEST_CODE);
+                    } catch (Exception e2) {
+                        Toast.makeText(MainActivity.this, "Erro GET_CONTENT: " + e2.getMessage(), Toast.LENGTH_LONG).show();
+                    }
+                }
+            });
+        }
+    }
+
+    @Override
+    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+
+        if (requestCode == STUDIO_PHOTO_REQUEST_CODE) {
+            if (resultCode == RESULT_OK && data != null) {
+                Uri uri = data.getData();
+                if (uri == null && data.getClipData() != null && data.getClipData().getItemCount() > 0) {
+                    uri = data.getClipData().getItemAt(0).getUri();
+                }
+                if (uri != null) {
+                    final Uri finalUri = uri;
+                    new Thread(() -> {
+                        try {
+                            String mimeType = getContentResolver().getType(finalUri);
+                            if (mimeType == null || mimeType.isEmpty()) mimeType = "image/jpeg";
+                            InputStream in = getContentResolver().openInputStream(finalUri);
+                            if (in == null) return;
+                            ByteArrayOutputStream out = new ByteArrayOutputStream();
+                            byte[] buf = new byte[8192];
+                            int n;
+                            while ((n = in.read(buf)) != -1) {
+                                out.write(buf, 0, n);
+                            }
+                            in.close();
+                            byte[] bytes = out.toByteArray();
+                            if (bytes.length > 0) {
+                                String b64 = Base64.encodeToString(bytes, Base64.NO_WRAP);
+                                String dataUrl = "data:" + mimeType + ";base64," + b64;
+                                String safeDataUrl = escapeJsString(dataUrl);
+                                mainHandler.post(() -> {
+                                    if (webView != null) {
+                                        webView.evaluateJavascript(
+                                            "if (window.onNativePhotoPicked) { window.onNativePhotoPicked('" + safeDataUrl + "'); }",
+                                            null
+                                        );
+                                    }
+                                });
+                            }
+                        } catch (Exception ignored) {}
+                    }).start();
+                }
+            }
+            return;
+        }
+
+        if (requestCode == FILE_CHOOSER_REQUEST_CODE) {
+            if (filePathCallback == null) return;
+            Uri[] results = WebChromeClient.FileChooserParams.parseResult(resultCode, data);
+            if (results == null && resultCode == RESULT_OK && data != null && data.getData() != null) {
+                results = new Uri[] { data.getData() };
+            }
+            filePathCallback.onReceiveValue(results);
+            filePathCallback = null;
+        }
     }
 
     private void applyImmersiveMode() {
