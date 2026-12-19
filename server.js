@@ -305,12 +305,16 @@ async function generateAndroidProject(workDir, appName, packageName, versionCode
     `package ${packageName};
 
 import android.app.Activity;
+import android.content.ContentResolver;
+import android.content.ContentValues;
 import android.content.Intent;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.Environment;
 import android.os.Handler;
 import android.os.Looper;
+import android.provider.MediaStore;
 import android.util.Base64;
 import android.view.View;
 import android.view.WindowManager;
@@ -323,6 +327,7 @@ import android.webkit.WebViewClient;
 import android.widget.Toast;
 import java.io.ByteArrayOutputStream;
 import java.io.InputStream;
+import java.io.OutputStream;
 
 public class MainActivity extends Activity {
     private static final int FILE_CHOOSER_REQUEST_CODE = 1001;
@@ -436,6 +441,93 @@ public class MainActivity extends Activity {
                     }
                 }
             });
+        }
+
+        @JavascriptInterface
+        public void savePngToGallery(String dataUrl, String fileName) {
+            new Thread(() -> {
+                try {
+                    if (dataUrl == null || dataUrl.trim().isEmpty()) {
+                        mainHandler.post(() -> {
+                            Toast.makeText(MainActivity.this, "Sem imagem para salvar", Toast.LENGTH_SHORT).show();
+                            if (webView != null) {
+                                webView.evaluateJavascript(
+                                    "if (window.onNativeImageSaved) { window.onNativeImageSaved(false); }",
+                                    null
+                                );
+                            }
+                        });
+                        return;
+                    }
+
+                    String cleanBase64 = dataUrl.contains(",")
+                        ? dataUrl.substring(dataUrl.indexOf(",") + 1)
+                        : dataUrl;
+                    byte[] bytes = Base64.decode(cleanBase64.trim(), Base64.DEFAULT);
+
+                    String safeName = (fileName == null || fileName.trim().isEmpty())
+                        ? ("studio_roge_" + System.currentTimeMillis() + ".png")
+                        : fileName.trim();
+                    if (!safeName.toLowerCase().endsWith(".png")) {
+                        safeName += ".png";
+                    }
+
+                    ContentResolver resolver = getContentResolver();
+                    ContentValues values = new ContentValues();
+                    values.put(MediaStore.Images.Media.DISPLAY_NAME, safeName);
+                    values.put(MediaStore.Images.Media.MIME_TYPE, "image/png");
+
+                    Uri uri;
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                        values.put(
+                            MediaStore.Images.Media.RELATIVE_PATH,
+                            Environment.DIRECTORY_PICTURES + "/StudioRoge"
+                        );
+                        values.put(MediaStore.Images.Media.IS_PENDING, 1);
+                        uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values);
+                        if (uri == null) throw new IllegalStateException("Falha ao criar item na galeria");
+
+                        try (OutputStream out = resolver.openOutputStream(uri)) {
+                            if (out == null) throw new IllegalStateException("Stream de saída nulo");
+                            out.write(bytes);
+                            out.flush();
+                        }
+
+                        values.clear();
+                        values.put(MediaStore.Images.Media.IS_PENDING, 0);
+                        resolver.update(uri, values, null, null);
+                    } else {
+                        uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values);
+                        if (uri == null) throw new IllegalStateException("Falha ao criar item na galeria");
+                        try (OutputStream out = resolver.openOutputStream(uri)) {
+                            if (out == null) throw new IllegalStateException("Stream de saída nulo");
+                            out.write(bytes);
+                            out.flush();
+                        }
+                    }
+
+                    mainHandler.post(() -> {
+                        Toast.makeText(MainActivity.this, "Salvo", Toast.LENGTH_SHORT).show();
+                        if (webView != null) {
+                            webView.evaluateJavascript(
+                                "if (window.onNativeImageSaved) { window.onNativeImageSaved(true); }",
+                                null
+                            );
+                        }
+                    });
+                } catch (Exception e) {
+                    final String errMsg = e.getMessage() != null ? e.getMessage() : "erro ao salvar";
+                    mainHandler.post(() -> {
+                        Toast.makeText(MainActivity.this, "Erro ao salvar: " + errMsg, Toast.LENGTH_LONG).show();
+                        if (webView != null) {
+                            webView.evaluateJavascript(
+                                "if (window.onNativeImageSaved) { window.onNativeImageSaved(false); }",
+                                null
+                            );
+                        }
+                    });
+                }
+            }).start();
         }
     }
 
