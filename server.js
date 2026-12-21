@@ -418,29 +418,49 @@ public class MainActivity extends Activity {
         webView.loadUrl("file:///android_asset/index.html");
     }
 
+    private void launchStudioGalleryPicker() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            try {
+                Intent pickImages = new Intent("android.provider.action.PICK_IMAGES");
+                pickImages.setType("image/*");
+                pickImages.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                startActivityForResult(pickImages, STUDIO_PHOTO_REQUEST_CODE);
+                return;
+            } catch (Exception ignored) {}
+        }
+
+        try {
+            Intent pickGallery = new Intent(
+                Intent.ACTION_PICK,
+                MediaStore.Images.Media.EXTERNAL_CONTENT_URI
+            );
+            pickGallery.setType("image/*");
+            pickGallery.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            startActivityForResult(pickGallery, STUDIO_PHOTO_REQUEST_CODE);
+        } catch (Exception e) {
+            try {
+                Intent fallback = new Intent(Intent.ACTION_GET_CONTENT);
+                fallback.addCategory(Intent.CATEGORY_OPENABLE);
+                fallback.setType("image/*");
+                fallback.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                startActivityForResult(
+                    Intent.createChooser(fallback, "Escolher foto"),
+                    STUDIO_PHOTO_REQUEST_CODE
+                );
+            } catch (Exception e2) {
+                Toast.makeText(
+                    MainActivity.this,
+                    "Erro ao abrir galeria: " + e2.getMessage(),
+                    Toast.LENGTH_LONG
+                ).show();
+            }
+        }
+    }
+
     public class AndroidBridge {
         @JavascriptInterface
         public void pickPhotoForStudio() {
-            mainHandler.post(() -> {
-                Toast.makeText(MainActivity.this, "Chamou pickPhotoForStudio", Toast.LENGTH_SHORT).show();
-                try {
-                    Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
-                    intent.addCategory(Intent.CATEGORY_OPENABLE);
-                    intent.setType("image/*");
-                    intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
-                    startActivityForResult(intent, STUDIO_PHOTO_REQUEST_CODE);
-                } catch (Exception e) {
-                    Toast.makeText(MainActivity.this, "Erro OPEN_DOCUMENT: " + e.getMessage(), Toast.LENGTH_LONG).show();
-                    try {
-                        Intent fallback = new Intent(Intent.ACTION_GET_CONTENT);
-                        fallback.addCategory(Intent.CATEGORY_OPENABLE);
-                        fallback.setType("image/*");
-                        startActivityForResult(fallback, STUDIO_PHOTO_REQUEST_CODE);
-                    } catch (Exception e2) {
-                        Toast.makeText(MainActivity.this, "Erro GET_CONTENT: " + e2.getMessage(), Toast.LENGTH_LONG).show();
-                    }
-                }
-            });
+            mainHandler.post(() -> launchStudioGalleryPicker());
         }
 
         @JavascriptInterface
